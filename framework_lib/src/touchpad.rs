@@ -1,4 +1,4 @@
-use hidapi::{HidApi, HidDevice, HidError};
+use hidapi::{DeviceInfo, HidApi, HidDevice, HidError};
 use log::Level;
 
 pub const PIX_VID: u16 = 0x093A;
@@ -115,100 +115,126 @@ fn read_360_ver(device: &HidDevice) -> Result<u16, HidError> {
     ]))
 }
 
+/// PixArt touchpads whose firmware version can be read
+const FW_VER_PIDS: [u16; 5] = [0x0274, 0x0239, 0x0360, 0x0343, 0x1343];
+/// Vendor-defined interface that answers the register reads
+const VENDOR_USAGE_PAGE: u16 = 0xFF00;
+
+/// Firmware version of the touchpad
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchpadFwVersion {
+    /// HID product ID, which identifies the touchpad IC
+    pub pid: u16,
+    /// Firmware version, shown as four hex digits (`v{:04X}`)
+    pub version: u16,
+}
+
+/// Find the vendor-defined interface of a supported touchpad
+fn find_touchpad(api: &HidApi) -> Option<&DeviceInfo> {
+    api.device_list().find(|dev_info| {
+        let vid = dev_info.vendor_id();
+        let pid = dev_info.product_id();
+        let usage_page = dev_info.usage_page();
+
+        debug!(
+            "  Found {:04X}:{:04X} (Usage Page {:04X})",
+            vid, pid, usage_page
+        );
+        if vid != PIX_VID || !FW_VER_PIDS.contains(&pid) {
+            debug!(
+                "  Skipping VID:PID. Expected {:04X}:{:04X?}",
+                PIX_VID, FW_VER_PIDS
+            );
+            return false;
+        }
+        if usage_page != VENDOR_USAGE_PAGE {
+            debug!("  Skipping usage page. Expected {:04X}", VENDOR_USAGE_PAGE);
+            return false;
+        }
+        true
+    })
+}
+
+fn read_fw_ver(device: &HidDevice, pid: u16) -> Result<u16, HidError> {
+    match pid {
+        0x0239 => read_239_ver(device),
+        0x0274 | 0x0343 | 0x1343 => read_274_ver(device),
+        0x0360 => read_360_ver(device),
+        _ => Err(hid_err(format!("Unsupported touchpad {:04X}", pid))),
+    }
+}
+
+/// Read the touchpad's firmware version.
+///
+/// Returns `Ok(None)` if there's no supported touchpad.
+pub fn get_touchpad_fw_ver() -> Result<Option<TouchpadFwVersion>, HidError> {
+    debug!("Looking for touchpad HID device");
+    let api = HidApi::new()?;
+    let Some(dev_info) = find_touchpad(&api) else {
+        return Ok(None);
+    };
+    let pid = dev_info.product_id();
+    let device = dev_info.open_device(&api)?;
+    Ok(Some(TouchpadFwVersion {
+        pid,
+        version: read_fw_ver(&device, pid)?,
+    }))
+}
+
 pub fn print_touchpad_fw_ver() -> Result<(), HidError> {
     debug!("Looking for touchpad HID device");
-    match HidApi::new() {
-        Ok(api) => {
-            for dev_info in api.device_list() {
-                let vid = dev_info.vendor_id();
-                let pid = dev_info.product_id();
-                let usage_page = dev_info.usage_page();
-                let hid_ver = dev_info.release_number();
-
-                debug!(
-                    "  Found {:04X}:{:04X} (Usage Page {:04X})",
-                    vid, pid, usage_page
-                );
-                if vid != PIX_VID
-                    || (pid != 0x0274
-                        && pid != 0x0239
-                        && pid != 0x0360
-                        && pid != 0x0343
-                        && pid != 0x1343)
-                {
-                    debug!(
-                        "  Skipping VID:PID. Expected {:04X}:{:04X}/{:04X}/{:04X}/{:04X}/{:04X}",
-                        PIX_VID, 0x0274, 0x0239, 0x0360, 0x0343, 0x1343
-                    );
-                    continue;
-                }
-                if usage_page != 0xFF00 {
-                    debug!("  Skipping usage page. Expected {:04X}", 0xFF00);
-                    continue;
-                }
-
-                debug!("  Found matching touchpad HID device");
-                let device = dev_info.open_device(&api).unwrap();
-
-                println!("Touchpad");
-                info!("  IC Type:           {:04X}", pid);
-
-                let ver = match pid {
-                    0x0239 => format!("{:04X}", read_239_ver(&device)?),
-                    0x0274 => format!("{:04X}", read_274_ver(&device)?),
-                    0x0343 => format!("{:04X}", read_274_ver(&device)?),
-                    0x1343 => format!("{:04X}", read_274_ver(&device)?),
-                    0x0360 => format!("{:04X}", read_360_ver(&device)?),
-                    _ => "Unsupported".to_string(),
-                };
-                println!("  Firmware Version: v{}", ver);
-
-                if log_enabled!(Level::Debug) {
-                    println!("  Config space 1");
-                    print!("   ");
-                    for x in 0..16 {
-                        print!("0{:X} ", x);
-                    }
-                    println!();
-                    for y in 0..16 {
-                        print!("{:X}0 ", y);
-                        for x in 0..16 {
-                            print!("{:02X} ", read_byte(&device, 0x42, x + 16 * y)?);
-                        }
-                        println!();
-                    }
-                    println!("  Config space 2");
-                    print!("   ");
-                    for x in 0..16 {
-                        print!("0{:X} ", x);
-                    }
-                    println!();
-                    for y in 0..16 {
-                        print!("{:X}0 ", y);
-                        for x in 0..16 {
-                            print!("{:02X} ", read_byte(&device, 0x43, x + 16 * y)?);
-                        }
-                        println!();
-                    }
-                }
-
-                // Linux does not expose a useful version number for I2C HID devices
-                #[cfg(target_os = "linux")]
-                debug!("  HID Version        {:04X}", hid_ver);
-                #[cfg(not(target_os = "linux"))]
-                if ver != format!("{:04X}", hid_ver) || log_enabled!(Level::Debug) {
-                    println!("  HID Version       v{:04X}", hid_ver);
-                }
-
-                // If we found one, there's no need to look for more
-                return Ok(());
-            }
-        }
-        Err(e) => {
-            eprintln!("Failed to open hidapi. Error: {e}");
-            return Err(e);
-        }
+    let api = HidApi::new().inspect_err(|e| eprintln!("Failed to open hidapi. Error: {e}"))?;
+    let Some(dev_info) = find_touchpad(&api) else {
+        return Ok(());
     };
+    let pid = dev_info.product_id();
+    let hid_ver = dev_info.release_number();
+
+    debug!("  Found matching touchpad HID device");
+    let device = dev_info.open_device(&api)?;
+
+    println!("Touchpad");
+    info!("  IC Type:           {:04X}", pid);
+
+    let ver = format!("{:04X}", read_fw_ver(&device, pid)?);
+    println!("  Firmware Version: v{}", ver);
+
+    if log_enabled!(Level::Debug) {
+        println!("  Config space 1");
+        print!("   ");
+        for x in 0..16 {
+            print!("0{:X} ", x);
+        }
+        println!();
+        for y in 0..16 {
+            print!("{:X}0 ", y);
+            for x in 0..16 {
+                print!("{:02X} ", read_byte(&device, 0x42, x + 16 * y)?);
+            }
+            println!();
+        }
+        println!("  Config space 2");
+        print!("   ");
+        for x in 0..16 {
+            print!("0{:X} ", x);
+        }
+        println!();
+        for y in 0..16 {
+            print!("{:X}0 ", y);
+            for x in 0..16 {
+                print!("{:02X} ", read_byte(&device, 0x43, x + 16 * y)?);
+            }
+            println!();
+        }
+    }
+
+    // Linux does not expose a useful version number for I2C HID devices
+    #[cfg(target_os = "linux")]
+    debug!("  HID Version        {:04X}", hid_ver);
+    #[cfg(not(target_os = "linux"))]
+    if ver != format!("{:04X}", hid_ver) || log_enabled!(Level::Debug) {
+        println!("  HID Version       v{:04X}", hid_ver);
+    }
 
     Ok(())
 }
